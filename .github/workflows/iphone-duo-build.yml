@@ -10,9 +10,11 @@ on:
       - iphone-duo-adaptation
 
 jobs:
+  # 两个 job 用不同镜像并行跑，谁先成功用谁。
+  # xcode-27 是 Duo 适配的官方镜像，但 GitHub 侧资源偶尔长时间排不到
+  # （曾出现排队 15 分钟后被取消、runner_id 为 0 的情况）。
+  # macos-26 是通用镜像，可自行安装 Xcode 27.1，作为兜底。
   build-ipa:
-    # xcode-27 是 Apple Silicon 镜像（macOS 27）。它包含 Xcode 27.1，
-    # 但默认选中的是 27.0，所以下面必须显式切换工具链。
     runs-on: xcode-27
     timeout-minutes: 45
 
@@ -133,6 +135,110 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: build-log
+          path: build.log
+          if-no-files-found: ignore
+          retention-days: 7
+
+  build-ipa-fallback:
+    # macos-26 通用镜像：没有预装 Xcode 27.1 时自行安装，适配效果与 xcode-27 一致。
+    runs-on: macos-26
+    timeout-minutes: 60
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+
+      - name: 准备 Xcode 27.1
+        run: |
+          set -euo pipefail
+          app="$(ls -d /Applications/Xcode_27.1*.app 2>/dev/null | sort -r | head -1 || true)"
+          if [ -z "$app" ]; then
+            echo "镜像未预装 Xcode 27.1，开始下载安装…"
+            sudo xcode-select -s /Applications/Xcode_27.0.app || true
+            xcodebuild -downloadComponent Xcode 2>/dev/null || true
+            app="$(ls -d /Applications/Xcode_27.1*.app 2>/dev/null | sort -r | head -1 || true)"
+          fi
+          if [ -n "$app" ]; then
+            sudo xcode-select -s "$app"
+            echo "已切换到 $app"
+          else
+            echo "::warning::未能获得 Xcode 27.1，使用镜像默认 Xcode。"
+          fi
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+
+      - name: 生成 Xcode 工程
+        run: |
+          set -euo pipefail
+          python3 Tools/generate_project.py
+          count="$(grep -c "App/DuoAdaptation.swift" TDSCarKit.xcodeproj/project.pbxproj || true)"
+          echo "引用数: $count"
+          if [ "$count" -eq 0 ]; then
+            echo "::error::DuoAdaptation.swift 未进入工程"
+            exit 1
+          fi
+
+      - name: 构建未签名 App
+        run: |
+          set -uo pipefail
+          xcodebuild -project TDSCarKit.xcodeproj -scheme TDSCarKit \
+            -configuration Release -sdk iphoneos \
+            -derivedDataPath build/source \
+            CODE_SIGN_IDENTITY=- CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO CODE_SIGN_ENTITLEMENTS= \
+            build 2>&1 | tee build.log
+          status=${PIPESTATUS[0]}
+          if [ "$status" -ne 0 ] || grep -q "^\*\* BUILD FAILED \*\*" build.log; then
+            echo "::error::构建失败（退出码 $status）"
+            echo "=========== 错误摘要 ==========="
+            grep -E "error:|fatal error|Undefined symbol|no such module|BUILD FAILED" build.log | head -40 || true
+            echo "=========== 结尾 60 行 ==========="
+            tail -60 build.log
+            exit 1
+          fi
+
+      - name: 打包 IPA
+        run: |
+          set -euo pipefail
+          app_path="$(find build/source/Build/Products -maxdepth 2 -name 'TDSCarKit.app' -type d | head -1)"
+          if [ -z "$app_path" ]; then
+            echo "::error::未找到 TDSCarKit.app"
+            exit 1
+          fi
+          mkdir -p Payload
+          cp -R "$app_path" Payload/
+          zip -qry CarWithin-duo-unsigned.ipa Payload
+          rm -rf Payload
+          ls -lh CarWithin-duo-unsigned.ipa
+
+      - name: 确认 Duo 适配已编入
+        run: |
+          set -euo pipefail
+          rm -rf verify && mkdir -p verify
+          unzip -q CarWithin-duo-unsigned.ipa -d verify
+          app="verify/Payload/TDSCarKit.app"
+          echo "--- DTSDKName ---"
+          /usr/libexec/PlistBuddy -c 'Print :DTSDKName' "$app/Info.plist" || true
+          strings "$app/TDSCarKit" > symbols.txt || true
+          if grep -q "DuoAdaptation" symbols.txt; then
+            echo "DuoAdaptation 已编入二进制"
+          else
+            echo "::error::未找到 DuoAdaptation"
+            exit 1
+          fi
+
+      - name: 上传 IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: CarWithin-duo-unsigned-ipa-fallback
+          path: CarWithin-duo-unsigned.ipa
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: 上传构建日志
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log-fallback
           path: build.log
           if-no-files-found: ignore
           retention-days: 7
