@@ -2345,7 +2345,9 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         }
     }
     private func instrumentPhoneInfo() -> TailingPhoneInfo {
-        let screen = view.window?.screen ?? UIScreen.main
+        // iPhone Duo：UIScreen.main 自 iOS 26 起已废弃，双屏设备上语义有歧义。
+        // 这里只用当前窗口所在屏幕；取不到时按 0 处理，由下游走自身默认值。
+        let screen = view.window?.screen
         let rotation: Int
         switch view.window?.windowScene?.interfaceOrientation {
         case .landscapeLeft: rotation = 1
@@ -2356,7 +2358,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         return TailingPhoneInfo(package: Bundle.main.bundleIdentifier ?? "CarWithin",
             versionCode: Int(Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "0") ?? 0,
             model: UIDevice.current.model, systemVersion: UIDevice.current.systemVersion,
-            width: Int(screen.bounds.width * screen.scale), height: Int(screen.bounds.height * screen.scale), rotation: rotation)
+            width: Int((screen?.bounds.width ?? 0) * (screen?.scale ?? 0)), height: Int((screen?.bounds.height ?? 0) * (screen?.scale ?? 0)), rotation: rotation)
     }
 
     @objc private func toggleVogeTestPattern() {
